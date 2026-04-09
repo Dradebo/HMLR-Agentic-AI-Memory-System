@@ -10,6 +10,7 @@ import os
 # Must be set BEFORE importing phoenix (which happens in core.telemetry)
 os.environ["PHOENIX_WORKING_DIR"] = os.path.join(os.getcwd(), "phoenix_storage")
 
+import argparse
 import asyncio
 from typing import Optional
 
@@ -32,6 +33,24 @@ from core.telemetry import init_telemetry
 async def main():
     """Main console interface for CognitiveLattice."""
     
+    parser = argparse.ArgumentParser(description="CognitiveLattice CLI / Socket Server")
+    parser.add_argument(
+        "--socket",
+        dest="socket_path",
+        help="Enable socket mode for external clients (path to Unix socket)."
+    )
+    parser.add_argument(
+        "--socket-only",
+        action="store_true",
+        help="Run only the socket server without the interactive CLI."
+    )
+    parser.add_argument(
+        "--socket-auth",
+        dest="socket_auth",
+        help="Shared secret token required by socket clients."
+    )
+    args = parser.parse_args()
+    
     # === Phase 10: Initialize Observability === #
     init_telemetry()
     
@@ -44,6 +63,12 @@ async def main():
     
     # === Phase 1 & 3: Create ConversationEngine === #
     conversation_engine = ComponentFactory.create_conversation_engine(components)
+
+    socket_server = None
+    if args.socket_path:
+        from core.socket_server import HMLRSocketServer
+        socket_server = HMLRSocketServer(conversation_engine, args.socket_path, auth_token=args.socket_auth)
+        await socket_server.start()
     
     # === Welcome Message === #
     print("\n📋 CognitiveLattice Interactive Agent")
@@ -55,11 +80,15 @@ async def main():
     
     # === Main Loop === #
     loop = asyncio.get_running_loop()
-    while True:
-        try:
-            # Use run_in_executor for input to avoid blocking the event loop
-            # This allows background tasks (like Scribe) to complete while waiting for user input
-            user_query = await loop.run_in_executor(None, input, "\nYour request: ")
+    try:
+        if args.socket_path and args.socket_only:
+            print("🧠 Socket-only mode enabled. Awaiting clients...")
+            await asyncio.Future()  # Run forever until cancelled
+            return
+        
+        while True:
+            try:
+                user_query = await loop.run_in_executor(None, input, "\nYour request: ")
             
             # === Special Commands (kept in main.py) === #
             
@@ -167,13 +196,16 @@ async def main():
             # Display the response
             print(response.to_console_display())
 
-        except KeyboardInterrupt:
-            print("\n⚠️ Process interrupted by user. Exiting.")
-            break
-        except Exception as e:
-            print(f"\n❌ An error occurred during interactive analysis: {e}")
-            import traceback
-            traceback.print_exc()
+            except KeyboardInterrupt:
+                print("\n⚠️ Process interrupted by user. Exiting.")
+                break
+            except Exception as e:
+                print(f"\n❌ An error occurred during interactive analysis: {e}")
+                import traceback
+                traceback.print_exc()
+    finally:
+        if socket_server:
+            await socket_server.stop()
 
 
 if __name__ == "__main__":

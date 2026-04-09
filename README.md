@@ -207,16 +207,206 @@ Cost-efficient mini-model orchestration with pro-level behavior
    ```
 
 3. Set up environment variables in a `.env` file:
+
+   > **Note:** Copy `.env.example` and customize for your provider. Verified model names as of Dec 2024 below.
+
+   **For OpenRouter (Free Tier - Recommended for Most Users):**
+   ```env
+   OPENAI_API_KEY=sk-or-v1-YOUR_OPENROUTER_KEY
+   OPENAI_BASE_URL=https://openrouter.ai/api/v1
+
+   # Verified working models (Dec 2024)
+   HMLR_MODEL_NAME=meta-llama/llama-3.3-70b-instruct:free
+   HMLR_GOVERNOR_MODEL=meta-llama/llama-3.3-70b-instruct:free
+   HMLR_SCRIBE_MODEL=meta-llama/llama-3.3-70b-instruct:free
+   HMLR_FACT_SCRUBBER_MODEL=meta-llama/llama-3.3-70b-instruct:free
+
+   # Required for free tier
+   HMLR_HTTP_REFERER=https://github.com/YOUR_USERNAME/YOUR_PROJECT
+   HMLR_X_TITLE=YOUR_PROJECT_NAME
    ```
-   OPENAI_API_KEY=your_openai_key_here
-   LANGSMITH_API_KEY=your_langsmith_key_here  # Optional
+
+   **For Local Ollama (100% Private):**
+   ```env
+   OPENAI_API_KEY=ollama
+   OPENAI_BASE_URL=http://localhost:11434/v1
+
+   # Install Ollama, then: ollama pull qwen2.5
+   HMLR_MODEL_NAME=qwen2.5:latest
+   HMLR_GOVERNOR_MODEL=qwen2.5:latest
+   HMLR_SCRIBE_MODEL=qwen2.5:latest
+   HMLR_FACT_SCRUBBER_MODEL=qwen2.5:latest
    ```
+
+   **For OpenAI (Original):**
+   ```env
+   OPENAI_API_KEY=sk-proj-YOUR_OPENAI_KEY
+   # OPENAI_BASE_URL defaults to https://api.openai.com/v1 if not set
+   HMLR_MODEL_NAME=gpt-4o-mini
+   ```
+
+   **Optional:**
+   ```env
+   LANGSMITH_API_KEY=your_langsmith_key_here  # For test result tracking
+   ```
+
+   > **Important:** Free tier model names change frequently on OpenRouter. Check [openrouter.ai/models](https://openrouter.ai/models) for current availability. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) if models don't work.
 
 ### Running HMLR
 Start the interactive console:
 ```bash
 python main.py
 ```
+
+### Socket Mode & CLI Skills
+
+Run HMLR as a shared memory service for other CLIs:
+
+```bash
+python main.py --socket /tmp/hmlr.sock --socket-auth MY_SECRET
+```
+
+- `--socket` enables the Unix socket server.
+- `--socket-auth` (optional) requires clients to send the shared secret.
+- Use `--socket-only` to skip the interactive CLI and run as a daemon.
+
+Integrations for Codex CLI and Claude Code CLI live in `integrations/`:
+
+1. Copy `integrations/codex_skill.py` (Codex) or `integrations/claude_skill.py` (Claude) plus `integrations/hmlr_socket_client.py` into the CLI’s skill folder.
+2. Set env vars (or manifest entries) `HMLR_SOCKET=/tmp/hmlr.sock` and `HMLR_SECRET=MY_SECRET`.
+3. Register the hooks (`hook_before`/`hook_after` for Codex, `before_request`/`after_response` for Claude) so every request calls `hydrate` before hitting Anthropic/OpenAI and `complete` after the model responds.
+4. (Optional) enable `cmd: "process"` if you want HMLR to generate the entire reply for certain conversations.
+
+Detailed guide (including CLI manifest examples and troubleshooting): [docs/SOCKET_INTEGRATION.md](docs/SOCKET_INTEGRATION.md)
+
+Launch the GUI helper to edit `.env`, set model assignments, and start the socket server:
+
+```bash
+python tools/hmlr_gui.py
+```
+
+The GUI walks you through:
+- Entering provider API keys, base URL, and per-component model names (default/governor/scribe/facts/metadata/gardener).
+- Selecting the socket path (`/tmp/hmlr.sock` by default) and an optional shared secret for client auth.
+- Starting the socket server in the background so Codex/Claude can connect immediately.
+
+> Tip: run the GUI once to configure `.env`, then use `python main.py --socket ... --socket-auth ...` during development or add the command to your system’s launch scripts so HMLR is always available as a memory service.
+
+The GUI presents fields for API keys, per-component models, socket path, and shared secret, then writes `.env` and can start the socket service with one click.
+
+**Codex wiring helper:**
+
+1. Start the socket server (`python main.py --socket /tmp/hmlr.sock --socket-auth SUPER_SECRET` or via the GUI).
+2. Install the skill files:
+   ```bash
+   scripts/install_codex_skill.py --dest ~/.codex/skills/hmlr --socket /tmp/hmlr.sock --secret SUPER_SECRET
+   ```
+   This copies the socket client + skill and writes `hmlr_manifest.yaml` with the manifest snippet to paste into your Codex CLI configuration.
+3. Add the snippet to your Codex CLI skill config so `hook_before`/`hook_after` call HMLR automatically.
+4. Confirm the service is reachable:
+   ```bash
+   scripts/socket_sanity_check.py --socket /tmp/hmlr.sock --secret SUPER_SECRET --message "sanity test"
+   ```
+   The script pings, hydrates, and completes a dummy turn, ensuring Codex can talk to HMLR before you start long sessions.
+
+---
+
+## 🌐 Multi-Model Support
+
+HMLR supports three provider types: **OpenRouter** (free tier), **Ollama** (local/private), and **OpenAI** (original). All providers verified working as of December 2024.
+
+### Provider Comparison
+
+| Feature | OpenRouter | Ollama | OpenAI |
+|---------|-----------|--------|--------|
+| **Cost** | Free tier available | $0 (local) | ~$0.15/1M tokens |
+| **Speed** | ~4-5s/query | ~6-10s/query* | ~2s/query |
+| **Privacy** | Data sent to provider | 100% local | Data sent to OpenAI |
+| **Setup** | Easy (API key only) | Moderate (install required) | Easy (API key only) |
+| **Best For** | Most users, free tier | Privacy-conscious, offline | Production, fastest |
+
+*First query ~30s (model loading), subsequent queries 3-10s
+
+### Quick Start by Provider
+
+#### OpenRouter (Recommended for Most Users)
+
+1. Sign up at [openrouter.ai](https://openrouter.ai)
+2. Create API key
+3. Configure `.env`:
+   ```env
+   OPENAI_API_KEY=sk-or-v1-YOUR_KEY
+   OPENAI_BASE_URL=https://openrouter.ai/api/v1
+   HMLR_MODEL_NAME=meta-llama/llama-3.3-70b-instruct:free
+   HMLR_HTTP_REFERER=https://github.com/YOUR_USERNAME/YOUR_PROJECT
+   HMLR_X_TITLE=YOUR_PROJECT_NAME
+   ```
+
+**Verified Working Free Models (Dec 2024):**
+- `meta-llama/llama-3.3-70b-instruct:free` ✅ Best general purpose
+- `qwen/qwen3-coder:free` ✅ Good for coding tasks
+- `mistralai/devstral-2512:free` ✅ Development assistant
+- `openai/gpt-oss-120b:free` ✅ Large model
+
+Check current models: https://openrouter.ai/models
+
+#### Ollama (100% Private, Unlimited Queries)
+
+1. Install Ollama: `curl https://ollama.ai/install.sh | sh`
+2. Pull a model: `ollama pull qwen2.5`
+3. Start service: `ollama serve`
+4. Configure `.env`:
+   ```env
+   OPENAI_API_KEY=ollama
+   OPENAI_BASE_URL=http://localhost:11434/v1
+   HMLR_MODEL_NAME=qwen2.5:latest
+   ```
+
+**Recommended Models:**
+- `qwen2.5:latest` (7B) - 8GB RAM minimum, good balance
+- `llama3.1:8b` - 12GB RAM, very good quality
+- `phi3:mini` - 4GB RAM, fast but lower quality
+
+#### OpenAI (Original)
+
+1. Get API key from [platform.openai.com](https://platform.openai.com/api-keys)
+2. Configure `.env`:
+   ```env
+   OPENAI_API_KEY=sk-proj-YOUR_KEY
+   HMLR_MODEL_NAME=gpt-4o-mini
+   ```
+
+### Component-Specific Models
+
+HMLR allows different models for each component:
+
+```env
+HMLR_MODEL_NAME=meta-llama/llama-3.3-70b-instruct:free  # Default
+HMLR_GOVERNOR_MODEL=meta-llama/llama-3.3-70b-instruct:free  # Routing
+HMLR_SCRIBE_MODEL=meta-llama/llama-3.3-70b-instruct:free  # Profiles
+HMLR_FACT_SCRUBBER_MODEL=meta-llama/llama-3.3-70b-instruct:free  # Facts
+HMLR_METADATA_MODEL=meta-llama/llama-3.3-70b-instruct:free  # Intent/keyword extraction
+HMLR_GARDENER_MODEL=meta-llama/llama-3.3-70b-instruct:free  # Gardener summaries/meta-tags
+```
+
+Each component falls back to `HMLR_MODEL_NAME` if not specified.
+
+### Troubleshooting
+
+**Model not found (404)?**
+- OpenRouter free tier models change frequently
+- Check https://openrouter.ai/models for current list
+- See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+
+**NumPy compatibility error?**
+```bash
+uv pip install "numpy<2"
+```
+
+**Full troubleshooting guide:** [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+**Verification results:** [docs/VERIFICATION_RESULTS.md](docs/VERIFICATION_RESULTS.md)
+
+---
 
 ### Running Tests
 Run RAGAS benchmarks:

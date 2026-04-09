@@ -9,7 +9,7 @@ import json
 
 def extract_metadata_with_nano(query: str, api_client, active_span_topic: str = None) -> dict:
     """
-    Use GPT-4.1-nano to extract ALL metadata in a single call:
+    Use the configured metadata model to extract ALL metadata in a single call:
     - Intent (for routing)
     - Keywords (for semantic embedding/search)
     - Topics (high-level categories for interest tracking)
@@ -81,9 +81,13 @@ Return JSON in this EXACT format:
   "new_topic_label": null
 }}"""
         
-        response = api_client.query_external_api(prompt, model="gpt-4.1-nano").strip()
+        response = api_client.query_external_api(
+            prompt,
+            component_type="metadata",
+            max_tokens=300
+        ).strip()
         
-        print(f"   🤖 GPT-4.1-nano metadata extraction response:")
+        print(f"   🤖 Metadata extraction response:")
         print(f"      {response[:200]}...")
         
         # Parse JSON response
@@ -110,7 +114,7 @@ Return JSON in this EXACT format:
         }
             
     except json.JSONDecodeError as e:
-        print(f"   ⚠️ Failed to parse JSON from GPT-4.1-nano: {e}")
+        print(f"   ⚠️ Failed to parse JSON from metadata model: {e}")
         print(f"      Response was: {response}")
         # Try to extract intent at least
         if "planning" in response.lower():
@@ -120,7 +124,7 @@ Return JSON in this EXACT format:
         else:
             return {"intent": "chat", "action": "chat", "keywords": [], "topics": [], "affect": "neutral", "confidence": 0.7}
     except Exception as e:
-        print(f"   ⚠️ GPT-4.1-nano metadata extraction failed: {e}, falling back to chat")
+        print(f"   ⚠️ Metadata extraction failed: {e}, falling back to chat")
         return {"intent": "chat", "action": "chat", "keywords": [], "topics": [], "affect": "neutral", "confidence": 0.5}
 
 
@@ -274,7 +278,7 @@ def diagnose_content_type(sample_text):
 
 def diagnose_user_intent(user_query, api_client=None, server_url="http://localhost:8080/completion"):
     """
-    Classify the user's intent using GPT-4.1-nano (fast, cheap, accurate).
+    Classify the user's intent using the configured metadata model (fast, cheap, accurate).
     Falls back to old llama approach if api_client is None.
 
     Args:

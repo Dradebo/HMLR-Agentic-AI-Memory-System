@@ -7,10 +7,14 @@ import os
 import json
 import requests
 import base64
+import re
+import logging
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import time
 from core.telemetry import get_tracer
+
+logger = logging.getLogger(__name__)
 
 # Try to load environment variables, but don't fail if dotenv isn't available
 try:
@@ -57,8 +61,8 @@ Please provide a final, consolidated answer based on this data. The answer shoul
 """
 
         try:
-            # Using gpt-4.1-mini for stability and reliability
-            model = "gpt-4.1-mini"
+            # Use default model from configuration
+            model = self.default_model
             messages = [
                 {"role": "system", "content": "You are an expert synthesis agent. Your job is to combine multiple detailed JSON analyses into a single, coherent, and user-friendly answer."},
                 {"role": "user", "content": prompt}
@@ -151,7 +155,7 @@ Now create the plan for: "{user_query}"
 """
 
         try:
-            model = "gpt-4.1-mini"
+            model = self.default_model
             messages = [
                 {"role": "system", "content": "You are a world-class planner. CRITICAL REQUIREMENT: You MUST combine research and booking actions into single cohesive steps. NEVER separate 'research X' and 'book X' into different steps - they must be combined. You only provide consolidated plans, you do not execute them."},
                 {"role": "user", "content": prompt},
@@ -201,6 +205,7 @@ Now create the plan for: "{user_query}"
 
     """
     Client for sending CognitiveLattice chunks to external APIs
+    Supports OpenAI, OpenRouter, and Ollama via environment configuration
     """
     
     def __init__(self, api_provider="openai"):
@@ -208,6 +213,19 @@ Now create the plan for: "{user_query}"
         self.api_provider = api_provider
         self.api_key = self._load_api_key()
         self.base_url = self._get_base_url()
+        
+        # Model configuration from environment
+        self.default_model = os.getenv("HMLR_MODEL_NAME", "gpt-4o-mini")
+        self.governor_model = os.getenv("HMLR_GOVERNOR_MODEL", self.default_model)
+        self.scribe_model = os.getenv("HMLR_SCRIBE_MODEL", self.default_model)
+        self.fact_scrubber_model = os.getenv("HMLR_FACT_SCRUBBER_MODEL", self.default_model)
+        self.metadata_model = os.getenv("HMLR_METADATA_MODEL", self.default_model)
+        self.gardener_model = os.getenv("HMLR_GARDENER_MODEL", self.default_model)
+        
+        # Detect if using OpenRouter
+        self.is_openrouter = "openrouter.ai" in self.base_url.lower()
+        self.is_ollama = "localhost" in self.base_url.lower() or "127.0.0.1" in self.base_url.lower()
+        
         # Cache available models for this API key (used for graceful fallbacks)
         try:
             self.available_models = self._fetch_available_models()
@@ -225,11 +243,78 @@ Now create the plan for: "{user_query}"
             raise ValueError(f"Unsupported API provider: {self.api_provider}")
     
     def _get_base_url(self) -> str:
-        """Get base URL for API provider"""
+        """Get base URL for API provider from environment or default"""
+        # Check for explicit base URL override
+        base_url = os.getenv("OPENAI_BASE_URL")
+        if base_url:
+            # Ensure it ends with /v1 for OpenAI-compatible APIs
+            if not base_url.endswith("/v1"):
+                if base_url.endswith("/"):
+                    base_url = base_url + "v1"
+                else:
+                    base_url = base_url + "/v1"
+            return base_url
+        
+        # Default to OpenAI if not specified
         if self.api_provider == "openai":
             return "https://api.openai.com/v1"
         else:
             raise ValueError(f"Unsupported API provider: {self.api_provider}")
+    
+    def get_model_for_component(self, component_type: str) -> str:
+        """
+        Get the appropriate model for a specific component.
+        
+        Args:
+            component_type: One of "governor", "scribe", "fact_scrubber", or "default"
+        
+        Returns:
+            Model name string
+        """
+        model_map = {
+            "governor": self.governor_model,
+            "scribe": self.scribe_model,
+            "fact_scrubber": self.fact_scrubber_model,
+            "metadata": self.metadata_model,
+            "gardener": self.gardener_model,
+            "default": self.default_model
+        }
+        return model_map.get(component_type.lower(), self.default_model)
+    
+    def clean_response_content(self, content: str, log_thinking: bool = False) -> str:
+        """
+        Clean response content by stripping DeepSeek-R1 thinking tokens.
+        
+        DeepSeek-R1 outputs reasoning in <think>...</think> or <think>...</think> tags.
+        This function extracts and optionally logs the thinking, then strips it before JSON parsing.
+        
+        Args:
+            content: Raw response content from API
+            log_thinking: If True, log the extracted thinking content for debugging
+        
+        Returns:
+            Cleaned content string with thinking tokens removed
+        """
+        # Pattern to match both <think>...</think> and <think>...</think>
+        think_patterns = [
+            re.compile(r'<think>.*?</think>', re.DOTALL),
+            re.compile(r'<think>.*?</think>', re.DOTALL),
+            re.compile(r'<reasoning>.*?</reasoning>', re.DOTALL)
+        ]
+        
+        cleaned_content = content
+        for pattern in think_patterns:
+            # Extract thinking for optional logging
+            thought_match = pattern.search(cleaned_content)
+            if thought_match:
+                thought_content = thought_match.group(0)
+                if log_thinking:
+                    logger.info(f"DeepSeek-R1 thinking extracted: {thought_content[:200]}...")
+                
+                # Remove thinking from content
+                cleaned_content = pattern.sub('', cleaned_content).strip()
+        
+        return cleaned_content
 
     def _fetch_available_models(self) -> List[str]:
         """Fetch available model ids for this API key."""
@@ -243,7 +328,7 @@ Now create the plan for: "{user_query}"
             print(f"⚠️ Could not fetch available models: {e}")
             return []
     
-    def query_external_api(self, query: str, max_tokens: int = 2000, model: str = "gpt-4.1-mini") -> str:
+    def query_external_api(self, query: str, max_tokens: int = 2000, model: Optional[str] = None, component_type: Optional[str] = None) -> str:
         """
         Send a direct query to external API for simple questions and chat
         
@@ -253,14 +338,21 @@ Now create the plan for: "{user_query}"
                              - Use 1500 for short Q&A responses
                              - Use 2000-3000 for detailed explanations
                              - Use 4000-8000 for large structured outputs (plans, lists)
-            model (str): Model to use (default: "gpt-4.1-mini")
-                        - Use "gpt-4.1-nano" for fast, cheap metadata extraction
-                        - Use "gpt-4.1-mini" for general responses
+            model (str, optional): Model to use. If None, uses component-specific or default model
+            component_type (str, optional): Component type ("governor", "scribe", "fact_scrubber", "default")
+                                          to select appropriate model from configuration
             
         Returns:
             str: The response from the external API
         """
         try:
+            # Determine which model to use
+            if model is None:
+                if component_type:
+                    model = self.get_model_for_component(component_type)
+                else:
+                    model = self.default_model
+            
             print(f"🌐 Sending direct query to external API (model: {model})...")
             
             # Get current date for context
@@ -286,6 +378,8 @@ Now create the plan for: "{user_query}"
             # Extract content from normalized response shape
             try:
                 content = response_json["choices"][0]["message"]["content"]
+                # Clean DeepSeek-R1 thinking tokens if present
+                content = self.clean_response_content(content, log_thinking=False)
                 # Ensure content is a string
                 if not isinstance(content, str):
                     content = str(content)
@@ -523,8 +617,35 @@ Return analysis as structured JSON."""
         print(f"✅ Completed external analysis of {len(results)} chunks")
         return results
 
-    def _call_openai_api(self, model: str, messages: List[Dict[str, Any]], max_tokens: int, temperature: float) -> Dict[str, Any]:
-        """Make API call to OpenAI with specified model and parameters"""
+    def _get_headers(self) -> Dict[str, str]:
+        """Get headers for API request, including OpenRouter-specific headers if needed"""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+        
+        # Add OpenRouter-specific headers for free tier
+        if self.is_openrouter:
+            headers["HTTP-Referer"] = os.getenv("HMLR_HTTP_REFERER", "https://github.com/Dradebo/HMLR")
+            headers["X-Title"] = os.getenv("HMLR_X_TITLE", "HMLR Memory System")
+        
+        return headers
+    
+    def _call_openai_api(self, model: str, messages: List[Dict[str, Any]], max_tokens: int, temperature: float, max_retries: int = 3) -> Dict[str, Any]:
+        """
+        Make API call to OpenAI-compatible API with specified model and parameters.
+        Includes exponential backoff retry logic for rate limits and transient errors.
+        
+        Args:
+            model: Model name to use
+            messages: List of message dicts
+            max_tokens: Maximum tokens in response
+            temperature: Temperature setting
+            max_retries: Maximum number of retry attempts (default: 3)
+        
+        Returns:
+            Response dict with choices and usage
+        """
         
         # Start OpenTelemetry span
         with self.tracer.start_as_current_span("external_api_client.call_openai_api") as span:
@@ -535,10 +656,7 @@ Return analysis as structured JSON."""
             except Exception:
                 pass
 
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json"
-            }
+            headers = self._get_headers()
 
             payload = {
                 "model": model,
@@ -549,35 +667,92 @@ Return analysis as structured JSON."""
 
             # Try chat/completions first (most common). If provider returns an error
             # indicating the model requires a different endpoint, fall back to /responses.
+            # Implement exponential backoff for rate limits and transient errors
+            backoff_seconds = 2
+            
             try:
-                resp = requests.post(
-                    f"{self.base_url}/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=60
-                )
-                if resp.status_code in (400, 404):
-                    # Try to surface helpful body
+                for attempt in range(max_retries):
                     try:
-                        body = resp.json()
-                    except Exception:
-                        body = resp.text
-                    print(f"⚠️ Chat completions endpoint returned {resp.status_code}: {body}")
-                resp.raise_for_status()
-                result = resp.json()
-                
-                # Record usage and output
-                if "usage" in result:
-                    span.set_attribute("llm.token_count.total", result["usage"].get("total_tokens", 0))
-                    span.set_attribute("llm.token_count.prompt", result["usage"].get("prompt_tokens", 0))
-                    span.set_attribute("llm.token_count.completion", result["usage"].get("completion_tokens", 0))
-                
-                try:
-                    span.set_attribute("llm.output_messages", json.dumps(result.get("choices", [])))
-                except Exception:
-                    pass
-                    
-                return result
+                        resp = requests.post(
+                            f"{self.base_url}/chat/completions",
+                            headers=headers,
+                            json=payload,
+                            timeout=60
+                        )
+                        
+                        # Handle rate limit errors (429) with exponential backoff
+                        if resp.status_code == 429:
+                            if attempt < max_retries - 1:
+                                retry_after = resp.headers.get('Retry-After')
+                                if retry_after:
+                                    wait_time = int(retry_after)
+                                else:
+                                    wait_time = backoff_seconds
+                                
+                                logger.warning(f"Rate limit hit (429). Retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})...")
+                                time.sleep(wait_time)
+                                backoff_seconds *= 2  # Exponential backoff
+                                continue
+                            else:
+                                resp.raise_for_status()
+                        
+                        # Handle other 4xx errors
+                        if resp.status_code in (400, 404):
+                            # Try to surface helpful body
+                            try:
+                                body = resp.json()
+                            except Exception:
+                                body = resp.text
+                            print(f"⚠️ Chat completions endpoint returned {resp.status_code}: {body}")
+                        
+                        # Handle 5xx server errors with retry
+                        if 500 <= resp.status_code < 600:
+                            if attempt < max_retries - 1:
+                                logger.warning(f"Server error {resp.status_code}. Retrying in {backoff_seconds}s (attempt {attempt + 1}/{max_retries})...")
+                                time.sleep(backoff_seconds)
+                                backoff_seconds *= 2
+                                continue
+                        
+                        resp.raise_for_status()
+                        result = resp.json()
+                        
+                        # Record usage and output
+                        if "usage" in result:
+                            span.set_attribute("llm.token_count.total", result["usage"].get("total_tokens", 0))
+                            span.set_attribute("llm.token_count.prompt", result["usage"].get("prompt_tokens", 0))
+                            span.set_attribute("llm.token_count.completion", result["usage"].get("completion_tokens", 0))
+                        
+                        try:
+                            span.set_attribute("llm.output_messages", json.dumps(result.get("choices", [])))
+                        except Exception:
+                            pass
+                        
+                        # Clean DeepSeek-R1 thinking tokens from response if present
+                        if result.get("choices") and len(result["choices"]) > 0:
+                            content = result["choices"][0].get("message", {}).get("content", "")
+                            if content:
+                                cleaned_content = self.clean_response_content(content, log_thinking=False)
+                                result["choices"][0]["message"]["content"] = cleaned_content
+                        
+                        return result
+                        
+                    except requests.exceptions.RequestException as e:
+                        # Check if this is a retryable error
+                        if attempt < max_retries - 1:
+                            # Retry on connection errors, timeouts, etc.
+                            if isinstance(e, (requests.exceptions.ConnectionError, 
+                                            requests.exceptions.Timeout,
+                                            requests.exceptions.ReadTimeout)):
+                                logger.warning(f"Connection error: {e}. Retrying in {backoff_seconds}s (attempt {attempt + 1}/{max_retries})...")
+                                time.sleep(backoff_seconds)
+                                backoff_seconds *= 2
+                                continue
+                        
+                        # If we've exhausted retries, re-raise to trigger fallback logic
+                        if attempt == max_retries - 1:
+                            logger.error(f"Request failed after {max_retries} attempts: {e}")
+                            raise
+                            
             except requests.exceptions.HTTPError as e:
                 # If model exists but chat/completions failed, try the Responses API
                 status = getattr(e.response, 'status_code', None)

@@ -6,11 +6,13 @@ used by multiple interfaces (CLI, Flask API, Discord bot, etc.).
 """
 
 import re
+import json
 import traceback
 import asyncio
 from typing import Tuple, Optional, List, Dict, Any
 from datetime import datetime
 from core.telemetry import get_tracer
+from dataclasses import dataclass, field
 
 from core.models import ConversationResponse, ResponseStatus
 from memory.models import Intent, QueryType
@@ -21,6 +23,19 @@ from memory.retrieval.lattice import LatticeRetrieval, TheGovernor
 from memory.retrieval.hmlr_hydrator import Hydrator
 from memory.tabula_rasa import TabulaRasa
 # LLMMetadataExtractor no longer needed - nano prompting handles metadata better
+
+
+@dataclass
+class PendingTurn:
+    """Internal state for a turn prepared for external completion."""
+    turn_id: str
+    user_query: str
+    block_id: str
+    is_new_topic: bool
+    full_prompt: str
+    block_facts_count: int
+    memories_count: int
+    metadata: dict = field(default_factory=dict)
 
 
 class ConversationEngine:
@@ -134,6 +149,7 @@ class ConversationEngine:
         self.embedding_storage = embedding_storage
         self.previous_day = previous_day        # Planning session state
         self.planning_session_id = None
+        self._pending_turns: Dict[str, PendingTurn] = {}
         
         # HACK: Force chat intent for HMLR testing
         print("⚠️  HMLR TESTING MODE: Intent detection forced to 'chat' (except web automation)")
@@ -455,22 +471,9 @@ class ConversationEngine:
     async def _handle_chat(self, user_query: str) -> ConversationResponse:
         """
         Handle chat intent with Phase 11.9.D Bridge Block routing.
-        
-        This implements the CORRECTED HMLR architecture:
-        1. Governor: 3 parallel tasks (routing, memory retrieval, fact lookup)
-        2. Execute 1 of 4 routing scenarios
-        3. Hydrator: Load Bridge Block + format context + metadata instructions
-        4. Main LLM: Generate response + optional metadata JSON
-        5. Parse response, update block headers, append turn
-        
-        Args:
-            user_query: User's chat message
-        
-        Returns:
-            ConversationResponse with chat response and metadata
         """
-        print(f"💬 [Phase 11.9.D: Bridge Block Chat]")
-        
+        print("💬 [Phase 11.9.D: Bridge Block Chat]")
+
         if not self.external_api:
             return ConversationResponse(
                 response_text="I'm here to chat! (External API not available)",
@@ -478,286 +481,25 @@ class ConversationEngine:
                 detected_intent="chat",
                 detected_action="chat"
             )
-        
-        try:
-            # Start debug logging for this turn
-            self.debug_logger.start_turn()
-            self.debug_logger.log_user_query(user_query)
-            
-            # === PHASE 11.3: Chunking & Fact Extraction === #
-            # Generate turn_id immediately (needed for chunking)
-            turn_id = f"turn_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            print(f"   🔪 ChunkEngine: Chunking query (turn_id={turn_id})...")
-            
-            # Chunk the query into hierarchical structure (turn → paragraph → sentence)
-            chunks = []
-            if self.chunk_engine:
-                chunks = self.chunk_engine.chunk_turn(
-                    text=user_query,
-                    turn_id=turn_id,
-                    span_id=None  # Daily conversations don't have span_id yet
-                )
-                print(f"      ✅ Created {len(chunks)} chunks")
-            else:
-                print(f"      ⚠️  ChunkEngine not available, skipping chunking")
-            
-            # === USE GPT-4.1-NANO METADATA (extracted during intent detection) === #
-            metadata = getattr(self, '_current_metadata', {})
-            gpt_nano_keywords = metadata.get('keywords', [])
-            gpt_nano_topics = metadata.get('topics', [])
-            
-            if gpt_nano_keywords:
-                print(f"   🤖 Using GPT-4.1-nano keywords: {gpt_nano_keywords[:5]}")
-            
-            # === PHASE 11.9.D: Governor with 3 Parallel Tasks === #
-            day_id = self.conversation_mgr.current_day
-            print(f"   🏛️  Governor: Running 3 parallel tasks for day {day_id}...")
-            
-            # Start fact extraction in parallel with Governor (if chunks available)
-            fact_extraction_task = None
-            if self.fact_scrubber and chunks:
-                print(f"   🧹 FactScrubber: Starting extraction in parallel...")
-                fact_extraction_task = asyncio.create_task(
-                    self.fact_scrubber.extract_and_save(
-                        turn_id=turn_id,
-                        message_text=user_query,
-                        chunks=chunks,
-                        span_id=None,
-                        block_id=None  # Will update after Governor assigns block_id
-                    )
-                )
-            
-            # Call async govern() method (already implemented in Phase 11.9.A)
-            routing_decision, filtered_memories, facts = await self.governor.govern(user_query, day_id)
-            
-            print(f"      ✅ Routing: {routing_decision}")
-            print(f"      ✅ Memories: {len(filtered_memories)} filtered")
-            print(f"      ✅ Facts: {len(facts)} found")
-            
-            # === EXECUTE 1 OF 4 ROUTING SCENARIOS === #
-            block_id = None
-            is_new_topic = False
-            
-            matched_block_id = routing_decision.get('matched_block_id')
-            is_new = routing_decision.get('is_new_topic', False)
-            suggested_label = routing_decision.get('suggested_label', 'General Discussion')
-            
-            # Get last active block (should be only one with status='ACTIVE')
-            active_blocks = self.storage.get_active_bridge_blocks()
-            last_active_block = None
-            for block in active_blocks:
-                if block.get('status') == 'ACTIVE':
-                    last_active_block = block
-                    break
-            
-            # Determine which scenario to execute
-            if matched_block_id and last_active_block and matched_block_id == last_active_block['block_id']:
-                # === SCENARIO 1: Topic Continuation ===
-                print(f"   📌 SCENARIO 1: Topic Continuation (block {matched_block_id})")
-                block_id = matched_block_id
-                is_new_topic = False
-                # No status changes needed
-                
-            elif matched_block_id and not is_new:
-                # === SCENARIO 2: Topic Resumption ===
-                print(f"   🔄 SCENARIO 2: Topic Resumption (reactivate block {matched_block_id})")
-                
-                # Pause current active block if exists
-                if last_active_block:
-                    old_active_id = last_active_block['block_id']
-                    print(f"      Pausing old block: {old_active_id}")
-                    self.storage.update_bridge_block_status(old_active_id, 'PAUSED')
-                    self.storage.generate_block_summary(old_active_id)
-                
-                # Reactivate matched block
-                self.storage.update_bridge_block_status(matched_block_id, 'ACTIVE')
-                block_id = matched_block_id
-                is_new_topic = False
-                
-            elif is_new and not last_active_block:
-                # === SCENARIO 3: New Topic Creation (no active blocks) ===
-                print(f"   🆕 SCENARIO 3: New Topic Creation (first topic today)")
-                
-                # Extract keywords from query
-                keywords = gpt_nano_keywords or []
-                
-                # Create new Bridge Block
-                block_id = self.storage.create_new_bridge_block(
-                    day_id=day_id,
-                    topic_label=suggested_label,
-                    keywords=keywords
-                )
-                print(f"      Created block: {block_id}")
-                is_new_topic = True
-                
-            elif is_new and last_active_block:
-                # === SCENARIO 4: Topic Shift to New ===
-                print(f"   🔀 SCENARIO 4: Topic Shift to New")
-                
-                # Pause current active block
-                old_active_id = last_active_block['block_id']
-                print(f"      Pausing old block: {old_active_id}")
-                self.storage.update_bridge_block_status(old_active_id, 'PAUSED')
-                self.storage.generate_block_summary(old_active_id)
-                
-                # Extract keywords from query
-                keywords = gpt_nano_keywords or []
-                
-                # Create new Bridge Block
-                block_id = self.storage.create_new_bridge_block(
-                    day_id=day_id,
-                    topic_label=suggested_label,
-                    keywords=keywords
-                )
-                print(f"      Created block: {block_id}")
-                is_new_topic = True
-            
-            else:
-                # Fallback: Shouldn't happen, but create new block if needed
-                print(f"   ⚠️  FALLBACK: Creating new block (unexpected scenario)")
-                keywords = gpt_nano_keywords or []
-                block_id = self.storage.create_new_bridge_block(
-                    day_id=day_id,
-                    topic_label=suggested_label,
-                    keywords=keywords
-                )
-                is_new_topic = True
-            
-            # === PHASE 11.3: Update Facts with Block ID === #
-            # Wait for fact extraction to complete (if running)
-            if fact_extraction_task:
-                print(f"   🧹 Waiting for FactScrubber to complete...")
-                extracted_facts = await fact_extraction_task
-                print(f"      ✅ Extracted {len(extracted_facts)} facts")
-                
-                # Update facts with final block_id
-                if extracted_facts and block_id:
-                    print(f"      🔗 Linking {len(extracted_facts)} facts to block {block_id}...")
-                    updated_count = self.storage.update_facts_block_id(turn_id, block_id)
-                    print(f"      ✅ Updated {updated_count} facts with block_id")
-            
-            # === HYDRATOR: Format Context === #
-            print(f"   💧 Hydrator: Building context for block {block_id}...")
-            
-            # Get ALL facts for this specific block (not keyword-filtered facts from Governor)
-            # This allows LLM to fuzzy-match vague queries like "what was that credential?"
-            block_facts = self.storage.get_facts_for_block(block_id)
-            print(f"      📊 Loaded {len(block_facts)} facts for this block")
-            
-            # Get user profile context
-            user_profile_context = self.user_profile_manager.get_user_profile_context(max_tokens=300)
-            
-            # Build system prompt
-            system_prompt = f"""You are CognitiveLattice, an AI assistant with long-term memory.
-You maintain Bridge Blocks to organize conversations by topic.
-Use the conversation history and retrieved memories to provide informed, personalized responses.
 
-{user_profile_context if user_profile_context else ""}"""
-            
-            # Call hydrator with is_new_topic flag (Phase 11.9.C method)
-            full_prompt = self.context_hydrator.hydrate_bridge_block(
-                block_id=block_id,
-                memories=filtered_memories,
-                facts=block_facts,  # Use block-specific facts, not Governor's keyword-filtered facts
-                system_prompt=system_prompt,
-                user_message=user_query,
-                is_new_topic=is_new_topic
-            )
-            
-            print(f"      📏 Full prompt length: {len(full_prompt)} chars")
-            
-            # === MAIN LLM: Generate Response === #
-            print(f"   🤖 Calling main LLM...")
-            chat_response = self.external_api.query_external_api(full_prompt)
-            print(f"✅ Response received")
-            
-            # === PARSE METADATA JSON === #
-            print(f"   📋 Parsing metadata...")
-            metadata_json = None
-            response_text = chat_response
-            
-            # Extract JSON code block if present
-            import re
-            json_pattern = r'```json\s*(\{[^`]+\})\s*```'
-            json_match = re.search(json_pattern, chat_response, re.DOTALL)
-            
-            if json_match:
-                import json
-                try:
-                    metadata_json = json.loads(json_match.group(1))
-                    print(f"      ✅ Metadata JSON extracted: {list(metadata_json.keys())}")
-                    
-                    # Strip JSON block from user-facing response
-                    response_text = re.sub(json_pattern, '', chat_response, flags=re.DOTALL).strip()
-                except json.JSONDecodeError as e:
-                    print(f"      ⚠️  Failed to parse metadata JSON: {e}")
-            
-            # === UPDATE BRIDGE BLOCK HEADER === #
-            if metadata_json:
-                print(f"   💾 Updating Bridge Block header...")
-                try:
-                    # Update metadata in storage
-                    self.storage.update_bridge_block_metadata(block_id, metadata_json)
-                    print(f"      ✅ Header updated successfully")
-                except Exception as e:
-                    print(f"      ⚠️  Failed to update header: {e}")
-            
-            # === APPEND TURN TO BRIDGE BLOCK === #
-            print(f"   💾 Appending turn to Bridge Block...")
-            turn_data = {
-                "turn_id": turn_id,  # Reuse turn_id generated at start for chunking
-                "timestamp": datetime.now().isoformat(),
-                "user_message": user_query,
-                "ai_response": response_text
-            }
-            
-            try:
-                self.storage.append_turn_to_block(block_id, turn_data)
-                print(f"      ✅ Turn appended to block {block_id}")
-            except Exception as e:
-                print(f"      ⚠️  Failed to append turn: {e}")
-            
-            # === LOG AND RETURN === #
-            print(f"\n💬 Response: {response_text[:200]}...")
-            
-            # Log the response
-            self.debug_logger.log_llm_response(response_text, metadata={"llm_name": "main_llm", "block_id": block_id})
-            self.debug_logger.end_turn()
-            
-            # Log to session (for backward compatibility)
-            self.log_conversation_turn(user_query, response_text)
-            
-            self.session_manager.lattice.add_event({
-                "type": "chat_response",
-                "timestamp": datetime.now().isoformat(),
-                "query": user_query,
-                "response": response_text,
-                "bridge_block_id": block_id,
-                "is_new_topic": is_new_topic,
-                "metadata_updated": metadata_json is not None
-            })
-            
-            return ConversationResponse(
-                response_text=response_text,
-                status=ResponseStatus.SUCCESS,
-                detected_intent="chat",
-                detected_action="chat",
-                contexts_retrieved=len(filtered_memories),
-                sliding_window_turns=0,  # Bridge Blocks replace sliding window
-                citations_found=0,
-                context_efficiency=100.0  # Governor already filtered
-            )
-            
+        try:
+            pending_turn = await self._prepare_pending_turn(user_query)
+            if not pending_turn:
+                raise RuntimeError("Pending turn could not be prepared.")
+
+            print("   🤖 Calling main LLM...")
+            chat_response = self.external_api.query_external_api(pending_turn.full_prompt)
+            print("✅ Response received")
+
+            return await self._finalize_pending_turn(pending_turn, chat_response)
+
         except Exception as e:
-            print(f"❌ Chat API call failed: {e}")
+            print(f"❌ Chat pipeline failed: {e}")
             error_trace = traceback.format_exc()
             print(error_trace)
-            
+
             fallback_response = "I'm here to chat, but I'm having trouble connecting to my chat system right now."
-            
-            # Log to persistent storage
             self.log_conversation_turn(user_query, fallback_response)
-            
             self.session_manager.lattice.add_event({
                 "type": "chat_response",
                 "timestamp": datetime.now().isoformat(),
@@ -766,9 +508,8 @@ Use the conversation history and retrieved memories to provide informed, persona
                 "status": "error",
                 "error": str(e)
             })
-            
             self.debug_logger.end_turn()
-            
+
             return ConversationResponse(
                 response_text=fallback_response,
                 status=ResponseStatus.ERROR,
@@ -777,6 +518,257 @@ Use the conversation history and retrieved memories to provide informed, persona
                 error_message=str(e),
                 error_traceback=error_trace
             )
+
+    async def _prepare_pending_turn(self, user_query: str) -> Optional[PendingTurn]:
+        """Shared preparation pipeline for chat turns."""
+        # Start debug logging for this turn
+        self.debug_logger.start_turn()
+        self.debug_logger.log_user_query(user_query)
+
+        turn_id = f"turn_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        print(f"   🔪 ChunkEngine: Chunking query (turn_id={turn_id})...")
+
+        chunks = []
+        if self.chunk_engine:
+            chunks = self.chunk_engine.chunk_turn(
+                text=user_query,
+                turn_id=turn_id,
+                span_id=None
+            )
+            print(f"      ✅ Created {len(chunks)} chunks")
+        else:
+            print("      ⚠️  ChunkEngine not available, skipping chunking")
+
+        metadata = getattr(self, "_current_metadata", {})
+        gpt_keywords = metadata.get("keywords", [])
+        if gpt_keywords:
+            print(f"   🤖 Using metadata keywords: {gpt_keywords[:5]}")
+
+        day_id = self.conversation_mgr.current_day
+        print(f"   🏛️  Governor: Running 3 parallel tasks for day {day_id}...")
+
+        fact_extraction_task = None
+        if self.fact_scrubber and chunks:
+            print("   🧹 FactScrubber: Starting extraction in parallel...")
+            fact_extraction_task = asyncio.create_task(
+                self.fact_scrubber.extract_and_save(
+                    turn_id=turn_id,
+                    message_text=user_query,
+                    chunks=chunks,
+                    span_id=None,
+                    block_id=None
+                )
+            )
+
+        routing_decision, filtered_memories, facts = await self.governor.govern(user_query, day_id)
+
+        print(f"      ✅ Routing: {routing_decision}")
+        print(f"      ✅ Memories: {len(filtered_memories)} filtered")
+        print(f"      ✅ Facts: {len(facts)} found")
+
+        block_id, is_new_topic = await self._determine_block(routing_decision, gpt_keywords)
+
+        if fact_extraction_task:
+            print("   🧹 Waiting for FactScrubber to complete...")
+            extracted_facts = await fact_extraction_task
+            print(f"      ✅ Extracted {len(extracted_facts)} facts")
+            if extracted_facts and block_id:
+                print(f"      🔗 Linking {len(extracted_facts)} facts to block {block_id}...")
+                updated_count = self.storage.update_facts_block_id(turn_id, block_id)
+                print(f"      ✅ Updated {updated_count} facts with block_id")
+
+        print(f"   💧 Hydrator: Building context for block {block_id}...")
+        block_facts = self.storage.get_facts_for_block(block_id)
+        print(f"      📊 Loaded {len(block_facts)} facts for this block")
+
+        user_profile_context = self.user_profile_manager.get_user_profile_context(max_tokens=300)
+        system_prompt = f"""You are CognitiveLattice, an AI assistant with long-term memory.
+You maintain Bridge Blocks to organize conversations by topic.
+Use the conversation history and retrieved memories to provide informed, personalized responses.
+
+{user_profile_context if user_profile_context else ""}"""
+
+        full_prompt = self.context_hydrator.hydrate_bridge_block(
+            block_id=block_id,
+            memories=filtered_memories,
+            facts=block_facts,
+            system_prompt=system_prompt,
+            user_message=user_query,
+            is_new_topic=is_new_topic
+        )
+        print(f"      📏 Full prompt length: {len(full_prompt)} chars")
+
+        pending = PendingTurn(
+            turn_id=turn_id,
+            user_query=user_query,
+            block_id=block_id,
+            is_new_topic=is_new_topic,
+            full_prompt=full_prompt,
+            block_facts_count=len(block_facts),
+            memories_count=len(filtered_memories),
+            metadata={"routing_decision": routing_decision}
+        )
+        self._pending_turns[turn_id] = pending
+        return pending
+
+    async def _finalize_pending_turn(self, pending: PendingTurn, raw_response: str,
+                                     metadata_override: Optional[dict] = None) -> ConversationResponse:
+        """Finalize a prepared turn with the LLM response text."""
+        response_text = raw_response
+        metadata_json = metadata_override
+
+        print("   📋 Parsing metadata...")
+        if metadata_json is None:
+            json_pattern = r'```json\s*(\{[^`]+\})\s*```'
+            json_match = re.search(json_pattern, raw_response, re.DOTALL)
+            if json_match:
+                try:
+                    metadata_json = json.loads(json_match.group(1))
+                    print(f"      ✅ Metadata JSON extracted: {list(metadata_json.keys())}")
+                    response_text = re.sub(json_pattern, "", raw_response, flags=re.DOTALL).strip()
+                except json.JSONDecodeError as e:
+                    print(f"      ⚠️  Failed to parse metadata JSON: {e}")
+
+        if metadata_json:
+            print("   💾 Updating Bridge Block header...")
+            try:
+                self.storage.update_bridge_block_metadata(pending.block_id, metadata_json)
+                print("      ✅ Header updated successfully")
+            except Exception as err:
+                print(f"      ⚠️  Failed to update header: {err}")
+
+        print("   💾 Appending turn to Bridge Block...")
+        turn_data = {
+            "turn_id": pending.turn_id,
+            "timestamp": datetime.now().isoformat(),
+            "user_message": pending.user_query,
+            "ai_response": response_text
+        }
+        try:
+            self.storage.append_turn_to_block(pending.block_id, turn_data)
+            print(f"      ✅ Turn appended to block {pending.block_id}")
+        except Exception as err:
+            print(f"      ⚠️  Failed to append turn: {err}")
+
+        print(f"\n💬 Response: {response_text[:200]}...")
+        self.debug_logger.log_llm_response(response_text, metadata={"llm_name": "main_llm", "block_id": pending.block_id})
+        self.debug_logger.end_turn()
+        self.log_conversation_turn(pending.user_query, response_text)
+        self.session_manager.lattice.add_event({
+            "type": "chat_response",
+            "timestamp": datetime.now().isoformat(),
+            "query": pending.user_query,
+            "response": response_text,
+            "bridge_block_id": pending.block_id,
+            "is_new_topic": pending.is_new_topic,
+            "metadata_updated": metadata_json is not None
+        })
+
+        self._pending_turns.pop(pending.turn_id, None)
+
+        return ConversationResponse(
+            response_text=response_text,
+            status=ResponseStatus.SUCCESS,
+            detected_intent="chat",
+            detected_action="chat",
+            contexts_retrieved=pending.memories_count,
+            sliding_window_turns=0,
+            citations_found=0,
+            context_efficiency=100.0
+        )
+
+    async def _determine_block(self, routing_decision: Dict[str, Any], keywords: List[str]) -> Tuple[str, bool]:
+        """Apply the routing scenarios to pick/create a Bridge Block."""
+        print("   🔁 Determining Bridge Block scenario...")
+        block_id = None
+        is_new_topic = False
+
+        matched_block_id = routing_decision.get("matched_block_id")
+        is_new = routing_decision.get("is_new_topic", False)
+        suggested_label = routing_decision.get("suggested_label", "General Discussion")
+
+        active_blocks = self.storage.get_active_bridge_blocks()
+        last_active_block = None
+        for block in active_blocks:
+            if block.get("status") == "ACTIVE":
+                last_active_block = block
+                break
+
+        if matched_block_id and last_active_block and matched_block_id == last_active_block["block_id"]:
+            print(f"   📌 SCENARIO 1: Topic Continuation (block {matched_block_id})")
+            block_id = matched_block_id
+            is_new_topic = False
+        elif matched_block_id and not is_new:
+            print(f"   🔄 SCENARIO 2: Topic Resumption (reactivate block {matched_block_id})")
+            if last_active_block:
+                old_active_id = last_active_block["block_id"]
+                print(f"      Pausing old block: {old_active_id}")
+                self.storage.update_bridge_block_status(old_active_id, "PAUSED")
+                self.storage.generate_block_summary(old_active_id)
+            self.storage.update_bridge_block_status(matched_block_id, "ACTIVE")
+            block_id = matched_block_id
+            is_new_topic = False
+        elif is_new and not last_active_block:
+            print("   🆕 SCENARIO 3: New Topic Creation (first topic today)")
+            block_id = self.storage.create_new_bridge_block(
+                day_id=self.conversation_mgr.current_day,
+                topic_label=suggested_label,
+                keywords=keywords or []
+            )
+            print(f"      Created block: {block_id}")
+            is_new_topic = True
+        elif is_new and last_active_block:
+            print("   🔀 SCENARIO 4: Topic Shift to New")
+            old_active_id = last_active_block["block_id"]
+            print(f"      Pausing old block: {old_active_id}")
+            self.storage.update_bridge_block_status(old_active_id, "PAUSED")
+            self.storage.generate_block_summary(old_active_id)
+            block_id = self.storage.create_new_bridge_block(
+                day_id=self.conversation_mgr.current_day,
+                topic_label=suggested_label,
+                keywords=keywords or []
+            )
+            print(f"      Created block: {block_id}")
+            is_new_topic = True
+        else:
+            print("   ⚠️  FALLBACK: Creating new block (unexpected scenario)")
+            block_id = self.storage.create_new_bridge_block(
+                day_id=self.conversation_mgr.current_day,
+                topic_label=suggested_label,
+                keywords=keywords or []
+            )
+            is_new_topic = True
+
+        return block_id, is_new_topic
+
+    async def prepare_context_for_external_llm(self, user_query: str) -> Dict[str, Any]:
+        """
+        Prepare Bridge Block context for an external LLM client.
+
+        Returns metadata including turn_id and hydrated prompt so clients
+        can call their own models and later report the response.
+        """
+        pending = await self._prepare_pending_turn(user_query)
+        if not pending:
+            raise RuntimeError("Unable to prepare context for external LLM.")
+
+        return {
+            "turn_id": pending.turn_id,
+            "block_id": pending.block_id,
+            "is_new_topic": pending.is_new_topic,
+            "prompt": pending.full_prompt,
+            "memories_count": pending.memories_count,
+            "facts_count": pending.block_facts_count,
+            "metadata": pending.metadata
+        }
+
+    async def complete_external_turn(self, turn_id: str, response_text: str,
+                                     metadata_json: Optional[dict] = None) -> ConversationResponse:
+        """Finalize a turn that was completed by an external LLM."""
+        pending = self._pending_turns.get(turn_id)
+        if not pending:
+            raise ValueError(f"No pending turn found for turn_id={turn_id}")
+        return await self._finalize_pending_turn(pending, response_text, metadata_override=metadata_json)
     
     def _build_context_metadata(self, preliminary_context) -> str:
         """
