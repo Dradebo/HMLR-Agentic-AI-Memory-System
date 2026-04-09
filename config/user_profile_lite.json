@@ -1,13 +1,22 @@
 {
   "version": "1.0",
-  "last_updated": "2025-12-05T09:55:37.960156",
+  "last_updated": "2025-12-10T13:04:13.765549",
   "glossary": {
     "projects": [
-      
+      {
+        "key": "AI Memory Systems",
+        "domain": "AI / Software",
+        "description": "User's work on AI memory systems",
+        "status": "Active"
+      }
     ],
-    "entities": [],
-    "constraints": [
-      
-    ]
+    "entities": [
+      {
+        "key": "Sean",
+        "type": "Person",
+        "description": "User's name"
+      }
+    ],
+    "constraints": []
   }
 }
