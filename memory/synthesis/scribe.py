@@ -154,5 +154,5 @@ class Scribe:
         
         full_prompt = f"{SCRIBE_SYSTEM_PROMPT}\n\nCURRENT PROFILE CONTEXT:\n{current_profile}\n\nUSER INPUT: \"{user_input}\""
         
-        # Use mini for better reasoning capabilities than nano
-        return self.api_client.query_external_api(full_prompt, model="gpt-4.1-mini")
+        # Use component-specific model (configured via HMLR_SCRIBE_MODEL env var)
+        return self.api_client.query_external_api(full_prompt, component_type="scribe")

@@ -332,11 +332,11 @@ Return JSON:
 }}
 """
             try:
-                # Use fast, cheap model for routing
+                # Use component-specific model (configured via HMLR_GOVERNOR_MODEL env var)
                 # Note: Wrapping sync call until async API client is available
                 response = self.api_client.query_external_api(
                     routing_prompt, 
-                    model="gpt-4.1-mini"
+                    component_type="governor"
                 )
                 
                 # Parse JSON response
@@ -556,7 +556,8 @@ Return JSON:
                 
                 response = self.api_client.query_external_api(
                     filter_prompt,
-                    model="gpt-4.1-mini"
+                    component_type="governor",
+                    max_tokens=600
                 )
                 
                 # Parse JSON

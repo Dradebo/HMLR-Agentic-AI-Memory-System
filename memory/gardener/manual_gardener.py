@@ -287,7 +287,11 @@ class ManualGardener:
 Summary:"""
         
         try:
-            response = self.llm_client.query_external_api(prompt, model="gpt-4.1-mini")
+            response = self.llm_client.query_external_api(
+                prompt,
+                component_type="gardener",
+                max_tokens=600
+            )
             return response.strip()
         except Exception as e:
             print(f"      ⚠️  Summary generation failed for {turn_id}: {e}")
@@ -335,7 +339,11 @@ Return JSON array of tags in format:
 Tags:"""
         
         try:
-            response = self.llm_client.query_external_api(prompt, model="gpt-4.1-mini")
+            response = self.llm_client.query_external_api(
+                prompt,
+                component_type="gardener",
+                max_tokens=800
+            )
             
             # Extract JSON
             json_match = re.search(r'\[.*\]', response, re.DOTALL)
